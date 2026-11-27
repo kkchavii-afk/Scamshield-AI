@@ -1,0 +1,6 @@
+{
+  "name": "ScamShield AI – Your Digital Safety Guardian",
+  "description": "Think Before You Click – Stay Safe with AI. An interactive AI-powered cybersecurity assistant that detects phishing links, scam messages, social engineering, and digital impersonation.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
