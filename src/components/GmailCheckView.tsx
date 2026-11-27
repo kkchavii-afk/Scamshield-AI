@@ -1,15 +1,20 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  AtSign,
+  CheckCircle2,
   ExternalLink,
+  FileUp,
   Inbox,
   Loader2,
   LogOut,
   Mail,
   RefreshCw,
   ScanSearch,
+  Server,
   ShieldAlert,
   ShieldCheck,
+  XCircle,
 } from 'lucide-react';
 import { getUiCopy } from '../data/i18n';
 import {
@@ -19,7 +24,12 @@ import {
   signInWithGmail,
   signOutGmail,
 } from '../lib/gmailAuth';
-import type { GmailCheckResponse, LanguageCode } from '../types/scam';
+import { ScamDnaFingerprintCard } from './ScamDnaFingerprintCard';
+import type {
+  EmailVerificationResult,
+  GmailCheckResponse,
+  LanguageCode,
+} from '../types/scam';
 
 interface GmailCheckViewProps {
   language: LanguageCode;
@@ -35,6 +45,14 @@ export function GmailCheckView({ language, onScanEmailText }: GmailCheckViewProp
   const [isChecking, setIsChecking] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [report, setReport] = useState<GmailCheckResponse | null>(null);
+
+  // Universal Email Address & Content Verifier (works for any user without requiring Google OAuth)
+  const [verifyEmailInput, setVerifyEmailInput] = useState('');
+  const [verifyContentInput, setVerifyContentInput] = useState('');
+  const [isVerifyingEmail, setIsVerifyingEmail] = useState(false);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
+  const [verifyResult, setVerifyResult] = useState<EmailVerificationResult | null>(null);
+  const emlFileRef = useRef<HTMLInputElement | null>(null);
 
   const runSecurityCheck = async (token: string) => {
     setIsChecking(true);
@@ -77,17 +95,23 @@ export function GmailCheckView({ language, onScanEmailText }: GmailCheckViewProp
     return () => unsubscribe();
   }, []);
 
-  const handleGoogleSignIn = async () => {
+  const handleGoogleSignIn = async (forceConsent = false, preferDirectOAuth = false) => {
     setIsConnecting(true);
     setErrorMessage(null);
     try {
-      const { user, accessToken: freshToken } = await signInWithGmail();
+      const { email, accessToken: freshToken } = await signInWithGmail(
+        forceConsent,
+        preferDirectOAuth
+      );
       setAccessToken(freshToken);
-      setUserEmail(user.email);
+      setUserEmail(email);
       await runSecurityCheck(freshToken);
     } catch (err) {
       const error = err as { message?: string };
-      setErrorMessage(error.message || 'Google sign-in was cancelled or failed.');
+      setErrorMessage(
+        error.message ||
+          'Could not complete Google sign-in. Please allow popups and try again, or verify your email directly below.'
+      );
     } finally {
       setIsConnecting(false);
     }
@@ -99,6 +123,58 @@ export function GmailCheckView({ language, onScanEmailText }: GmailCheckViewProp
     setUserEmail(null);
     setReport(null);
     setErrorMessage(null);
+  };
+
+  const handleVerifyAnyEmail = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!verifyEmailInput.trim() && !verifyContentInput.trim()) {
+      setVerifyError('Please enter an email address or paste email text/headers to check.');
+      return;
+    }
+    setIsVerifyingEmail(true);
+    setVerifyError(null);
+    try {
+      const res = await fetch('/api/email/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          emailAddress: verifyEmailInput.trim(),
+          emailContent: verifyContentInput.trim(),
+          language,
+        }),
+      });
+      const data = (await res.json()) as EmailVerificationResult & { error?: string };
+      if (!res.ok) {
+        setVerifyError(data.error || 'Unable to verify this email right now.');
+        return;
+      }
+      setVerifyResult(data);
+    } catch {
+      setVerifyError('Network error while verifying email. Please try again.');
+    } finally {
+      setIsVerifyingEmail(false);
+    }
+  };
+
+  const handleUploadEmlFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setVerifyContentInput(text.slice(0, 8000));
+      if (!verifyEmailInput.trim()) {
+        const fromMatch = text.match(/From:[^\n<]*<([^>\s]+@[^>\s]+)>/i) ||
+          text.match(/From:\s*([^\s,\n]+@[^\s,\n]+)/i);
+        if (fromMatch?.[1]) {
+          setVerifyEmailInput(fromMatch[1].trim());
+        }
+      }
+      setVerifyError(null);
+    } catch {
+      setVerifyError('Could not read the selected email file.');
+    } finally {
+      e.target.value = '';
+    }
   };
 
   return (
@@ -147,10 +223,10 @@ export function GmailCheckView({ language, onScanEmailText }: GmailCheckViewProp
               <p className="text-sm text-slate-300 leading-relaxed">{copy.gmailCardDesc}</p>
             </div>
 
-            <div className="shrink-0">
+            <div className="shrink-0 flex flex-col items-start md:items-end gap-2">
               <button
                 type="button"
-                onClick={handleGoogleSignIn}
+                onClick={() => handleGoogleSignIn(false)}
                 disabled={isConnecting}
                 className="gsi-material-button"
               >
@@ -186,6 +262,14 @@ export function GmailCheckView({ language, onScanEmailText }: GmailCheckViewProp
                   </span>
                 </div>
               </button>
+              <button
+                type="button"
+                onClick={() => handleGoogleSignIn(true)}
+                disabled={isConnecting}
+                className="text-xs text-blue-300 hover:text-blue-200 underline cursor-pointer"
+              >
+                Re-grant Gmail read-only permission
+              </button>
             </div>
           </div>
 
@@ -210,7 +294,22 @@ export function GmailCheckView({ language, onScanEmailText }: GmailCheckViewProp
           className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 flex items-start gap-3 text-sm text-rose-200"
         >
           <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
-          <span>{errorMessage}</span>
+          <div className="space-y-2">
+            <p>{errorMessage}</p>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => handleGoogleSignIn(true, true)}
+                disabled={isConnecting}
+                className="px-3 py-1.5 rounded-md border border-rose-400/40 bg-rose-500/20 text-xs font-semibold text-rose-100 hover:bg-rose-500/30 cursor-pointer"
+              >
+                Try Direct Google Sign-In
+              </button>
+              <span className="text-xs text-rose-200/80">
+                Or verify any email address and scan emails right below without signing in.
+              </span>
+            </div>
+          </div>
         </div>
       )}
 
@@ -383,6 +482,263 @@ export function GmailCheckView({ language, onScanEmailText }: GmailCheckViewProp
           </div>
         </div>
       )}
+
+      {/* Universal Email Address & Content Verifier (Open to Everyone — No Google Login Required) */}
+      <section className="rounded-xl border border-slate-800 bg-[#0D1526] p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800/80 pb-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+              <Server className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+              <span>Universal Email &amp; Sender Verification · Open for All Users</span>
+            </div>
+            <h2 className="text-lg font-semibold text-slate-100">
+              Verify Any Email Address or Check Email Content
+            </h2>
+            <p className="text-xs text-slate-400">
+              Checks live DNS mail servers (MX), anti-spoofing records (SPF &amp; DMARC), disposable
+              domains, and AI phishing signals — works for Gmail, Outlook, Yahoo, or any email without
+              needing Google sign-in.
+            </p>
+          </div>
+
+          <div className="shrink-0">
+            <input
+              ref={emlFileRef}
+              type="file"
+              accept=".eml,.txt,.msg"
+              onChange={handleUploadEmlFile}
+              className="hidden"
+            />
+            <button
+              type="button"
+              onClick={() => emlFileRef.current?.click()}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-700 bg-slate-800/70 text-xs font-medium text-slate-200 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+            >
+              <FileUp className="w-4 h-4 text-cyan-300" aria-hidden="true" />
+              <span>Upload .eml / .txt Email</span>
+            </button>
+          </div>
+        </div>
+
+        <form onSubmit={handleVerifyAnyEmail} className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-4">
+            <div className="md:col-span-5 space-y-1.5">
+              <label htmlFor="verify-email-input" className="block text-xs font-medium text-slate-300">
+                Email Address to Verify (Yours or Sender)
+              </label>
+              <div className="relative">
+                <AtSign
+                  className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"
+                  aria-hidden="true"
+                />
+                <input
+                  id="verify-email-input"
+                  type="text"
+                  value={verifyEmailInput}
+                  onChange={(e) => setVerifyEmailInput(e.target.value)}
+                  placeholder="name@gmail.com or support@paypa1-check.com"
+                  className="w-full rounded-lg border border-slate-700 bg-[#080E1A] pl-9 pr-3 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="md:col-span-7 space-y-1.5">
+              <label htmlFor="verify-content-input" className="block text-xs font-medium text-slate-300">
+                Optional: Paste Email Subject, Headers, or Message Body
+              </label>
+              <textarea
+                id="verify-content-input"
+                rows={3}
+                value={verifyContentInput}
+                onChange={(e) => setVerifyContentInput(e.target.value)}
+                placeholder="Paste suspicious email text or raw headers here to detect phishing, impersonation, and Scam DNA..."
+                className="w-full rounded-lg border border-slate-700 bg-[#080E1A] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="submit"
+              disabled={isVerifyingEmail}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-xs sm:text-sm font-semibold text-white cursor-pointer disabled:opacity-60"
+            >
+              {isVerifyingEmail ? (
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+              )}
+              <span>{isVerifyingEmail ? 'Verifying Email & DNS...' : 'Verify Email & Scan Content'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setVerifyEmailInput('security-alert@paypa1-account-verify.xyz');
+                setVerifyContentInput(
+                  'Subject: URGENT: Your account is suspended!\nClick http://paypa1-account-verify.xyz/otp and send your 6-digit verification code within 20 minutes to avoid permanent closure.'
+                );
+                setVerifyError(null);
+              }}
+              className="text-xs text-cyan-300 hover:text-cyan-200 underline cursor-pointer"
+            >
+              Load phishing email example
+            </button>
+
+            {verifyResult && (
+              <button
+                type="button"
+                onClick={() => {
+                  setVerifyEmailInput('');
+                  setVerifyContentInput('');
+                  setVerifyResult(null);
+                  setVerifyError(null);
+                }}
+                className="text-xs text-slate-400 hover:text-slate-200 cursor-pointer"
+              >
+                {copy.clearBtn}
+              </button>
+            )}
+          </div>
+        </form>
+
+        {verifyError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 flex items-center gap-2 text-xs sm:text-sm text-rose-200"
+          >
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" aria-hidden="true" />
+            <span>{verifyError}</span>
+          </div>
+        )}
+
+        {verifyResult && (
+          <div className="space-y-5 pt-2">
+            <div
+              className={`rounded-xl border p-5 space-y-4 ${
+                verifyResult.verdict === 'Safe'
+                  ? 'border-emerald-500/45 bg-emerald-950/30'
+                  : verifyResult.verdict === 'Suspicious'
+                    ? 'border-amber-500/45 bg-amber-950/30'
+                    : 'border-rose-500/50 bg-rose-950/35'
+              }`}
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    {verifyResult.verdict === 'Safe' ? (
+                      <CheckCircle2 className="w-5 h-5 text-emerald-400" aria-hidden="true" />
+                    ) : (
+                      <ShieldAlert className="w-5 h-5 text-rose-400" aria-hidden="true" />
+                    )}
+                    <span className="text-sm font-bold text-slate-100">
+                      {copy.classificationLabels[verifyResult.verdict]} · {verifyResult.riskScore}/100 Risk
+                    </span>
+                  </div>
+                  <h3 className="text-base font-semibold text-slate-100">{verifyResult.headline}</h3>
+                  <p className="text-xs font-mono text-slate-300">{verifyResult.emailAddress}</p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                <div className="rounded-lg border border-slate-800 bg-[#080E1A]/90 p-3 space-y-1">
+                  <p className="text-slate-400">Syntax &amp; Domain</p>
+                  <p className="font-semibold flex items-center gap-1.5 text-slate-100">
+                    {verifyResult.syntaxValid && !verifyResult.isDisposableDomain ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <XCircle className="w-3.5 h-3.5 text-rose-400" />
+                    )}
+                    <span>
+                      {verifyResult.isDisposableDomain
+                        ? 'Disposable Domain'
+                        : verifyResult.syntaxValid
+                          ? 'Valid Format'
+                          : 'Invalid / Unverified'}
+                    </span>
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-slate-800 bg-[#080E1A]/90 p-3 space-y-1">
+                  <p className="text-slate-400">Mail Servers (MX)</p>
+                  <p className="font-semibold flex items-center gap-1.5 text-slate-100">
+                    {verifyResult.hasMxRecords ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <XCircle className="w-3.5 h-3.5 text-rose-400" />
+                    )}
+                    <span>{verifyResult.hasMxRecords ? 'Active MX Found' : 'No MX Found'}</span>
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-slate-800 bg-[#080E1A]/90 p-3 space-y-1">
+                  <p className="text-slate-400">SPF Anti-Spoof</p>
+                  <p className="font-semibold flex items-center gap-1.5 text-slate-100">
+                    {verifyResult.hasSpfRecord ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                    )}
+                    <span>{verifyResult.hasSpfRecord ? 'SPF Verified' : 'Missing SPF'}</span>
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-slate-800 bg-[#080E1A]/90 p-3 space-y-1">
+                  <p className="text-slate-400">DMARC Policy</p>
+                  <p className="font-semibold flex items-center gap-1.5 text-slate-100">
+                    {verifyResult.hasDmarcRecord ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    ) : (
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                    )}
+                    <span className="truncate">{verifyResult.dmarcPolicy}</span>
+                  </p>
+                </div>
+              </div>
+
+              <p className="text-sm text-slate-200 leading-relaxed">{verifyResult.explanation}</p>
+
+              {verifyResult.warningSigns.length > 0 && (
+                <div className="space-y-2">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    {copy.warningSignsTitle}
+                  </p>
+                  <ul className="space-y-1.5 text-xs text-slate-200">
+                    {verifyResult.warningSigns.map((w, idx) => (
+                      <li
+                        key={`${w.label}-${idx}`}
+                        className="rounded-lg border border-slate-800 bg-[#080E1A]/80 px-3 py-2"
+                      >
+                        <strong className="text-rose-300">{w.label}:</strong> {w.explanation}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {verifyResult.recommendations.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                    {copy.recommendationsTitle}
+                  </p>
+                  <ul className="list-disc pl-5 space-y-1 text-xs text-slate-300">
+                    {verifyResult.recommendations.map((rec, i) => (
+                      <li key={i}>{rec}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+
+            <ScamDnaFingerprintCard
+              dna={verifyResult.scamDna}
+              riskScore={verifyResult.riskScore}
+              warningSigns={verifyResult.warningSigns}
+              language={language}
+            />
+          </div>
+        )}
+      </section>
     </div>
   );
 }

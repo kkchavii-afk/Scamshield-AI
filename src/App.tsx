@@ -514,26 +514,49 @@ export default function App() {
     setErrorMessage(null);
 
     try {
-      const response = await fetch('/api/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: targetMode,
-          content: trimmed,
-          language: targetLang,
-          ...(targetMode === 'phone' && phoneOpts?.countryDialCode
-            ? { countryDialCode: phoneOpts.countryDialCode }
-            : {}),
-          ...(targetMode === 'phone' && phoneOpts?.countryName
-            ? { countryName: phoneOpts.countryName }
-            : {}),
-        }),
+      const requestBody = JSON.stringify({
+        mode: targetMode,
+        content: trimmed,
+        language: targetLang,
+        ...(targetMode === 'phone' && phoneOpts?.countryDialCode
+          ? { countryDialCode: phoneOpts.countryDialCode }
+          : {}),
+        ...(targetMode === 'phone' && phoneOpts?.countryName
+          ? { countryName: phoneOpts.countryName }
+          : {}),
       });
 
-      const payload = (await response.json()) as ScanAnalysisResult & { error?: string };
+      const doFetch = () =>
+        fetch('/api/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: requestBody,
+        });
 
-      if (!response.ok) {
-        setErrorMessage(payload.error || 'Analysis failed. Please verify your input and try again.');
+      let response: Response;
+      try {
+        response = await doFetch();
+        if (response.status >= 502) {
+          await new Promise((r) => setTimeout(r, 600));
+          response = await doFetch();
+        }
+      } catch {
+        await new Promise((r) => setTimeout(r, 600));
+        response = await doFetch();
+      }
+
+      const rawText = await response.text();
+      let payload: (ScanAnalysisResult & { error?: string }) | null = null;
+      try {
+        payload = rawText ? (JSON.parse(rawText) as ScanAnalysisResult & { error?: string }) : null;
+      } catch {
+        payload = null;
+      }
+
+      if (!response.ok || !payload) {
+        setErrorMessage(
+          payload?.error || 'Analysis failed. Please verify your input and try again.'
+        );
         return;
       }
 
@@ -541,7 +564,9 @@ export default function App() {
       setHistory((prev) => [payload, ...prev].slice(0, 50));
       notifyLinkedNumberOnThreat(payload);
     } catch {
-      setErrorMessage('Network error while contacting the ScamShield AI analyzer. Please try again.');
+      setErrorMessage(
+        'Could not reach the ScamShield AI analyzer right now. Please check your connection and try again.'
+      );
     } finally {
       setIsLoading(false);
     }
@@ -992,7 +1017,9 @@ export default function App() {
               currentResult={currentResult}
               isLoading={isLoading}
               errorMessage={errorMessage}
-              onAnalyze={(phoneOpts) => void runScan(undefined, undefined, undefined, phoneOpts)}
+              onAnalyze={(phoneOpts, contentOverride) =>
+                void runScan(undefined, contentOverride, undefined, phoneOpts)
+              }
               onReset={handleResetScanner}
               onAskAssistant={handleAskAssistantFromScan}
               onOpenPhoneProtection={() => setActiveView('phone')}

@@ -264,3 +264,24 @@ export interface AuthSessionInfo {
   ownerEmail: string;
 }
 
+export interface EmailVerificationResult {
+  id: string;
+  checkedAt: string;
+  emailAddress: string;
+  domain: string;
+  syntaxValid: boolean;
+  isDisposableDomain: boolean;
+  hasMxRecords: boolean;
+  mxRecords: string[];
+  hasSpfRecord: boolean;
+  spfSummary: string;
+  hasDmarcRecord: boolean;
+  dmarcPolicy: string;
+  verdict: ThreatClassification;
+  riskScore: number;
+  headline: string;
+  explanation: string;
+  warningSigns: WarningSign[];
+  recommendations: string[];
+  scamDna?: ScamDnaFingerprint;
+}

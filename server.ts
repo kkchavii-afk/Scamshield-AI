@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import express from 'express';
 import { createHash } from 'node:crypto';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +12,7 @@ import type {
   AuthSessionInfo,
   CybercrimeHotspot,
   CybercrimeRiskLevel,
+  EmailVerificationResult,
   GmailCheckResponse,
   GmailMessagePreview,
   GmailSecurityAlertItem,
@@ -906,8 +908,8 @@ async function startServer() {
       ].join('\n');
     }
 
-    try {
-      const response = await ai.models.generateContent({
+    const callAnalyzeAi = () =>
+      ai.models.generateContent({
         model: 'gemini-4-hydrogen',
         contents: userPrompt,
         config: {
@@ -915,17 +917,28 @@ async function startServer() {
           responseMimeType: 'application/json',
           responseSchema: RESPONSE_SCHEMA,
           thinkingConfig: {
-            thinkingLevel: ThinkingLevel.MEDIUM,
+            thinkingLevel: ThinkingLevel.LOW,
           },
         },
       });
 
+    try {
+      let response;
+      try {
+        response = await callAnalyzeAi();
+      } catch (firstErr) {
+        const e = firstErr as { status?: number; message?: string };
+        if (e.status === 503 || e.message?.includes('503') || e.message?.includes('UNAVAILABLE')) {
+          await new Promise((r) => setTimeout(r, 700));
+          response = await callAnalyzeAi();
+        } else {
+          throw firstErr;
+        }
+      }
+
       const rawText = (response.text ?? '').trim();
       if (!rawText) {
-        res.status(502).json({
-          error: 'The AI safety engine returned an empty response. Please try scanning again.',
-        });
-        return;
+        throw new Error('Empty response from AI safety engine');
       }
 
       const parsed = JSON.parse(rawText) as {
@@ -1039,7 +1052,7 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       const err = error as { status?: number; message?: string };
-      console.error('ScamShield AI analysis error:', err);
+      console.error('ScamShield AI analysis error (falling back to local analyzer):', err);
 
       const rawMsg = err.message || '';
       const status =
@@ -1048,22 +1061,222 @@ async function startServer() {
           : rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE')
             ? 503
             : 500;
-      let friendlyMessage = 'Unable to complete the AI security scan right now. Please try again.';
 
       if (status === 400 || status === 403) {
-        friendlyMessage =
-          'The AI service rejected the request or API key. Please check your API key in Settings > Secrets.';
-      } else if (status === 429) {
-        friendlyMessage =
-          'Rate limit reached for the AI analysis service. Please wait a moment and try again.';
-      } else if (status === 503) {
-        friendlyMessage =
-          'The AI analysis service is temporarily busy. Please try again in a few seconds.';
-      } else if (rawMsg && !rawMsg.trim().startsWith('{')) {
-        friendlyMessage = rawMsg;
+        res.status(status).json({
+          error:
+            'The AI service rejected the request or API key. Please check your API key in Settings > Secrets.',
+        });
+        return;
       }
 
-      res.status(status).json({ error: friendlyMessage });
+      // Deterministic cybersecurity fallback when upstream Gemini is temporarily busy (503/429/500)
+      const lower = content.toLowerCase();
+      const warningSigns: ScanAnalysisResult['warningSigns'] = [];
+      const tactics: ScanAnalysisResult['socialEngineeringTactics'] = [];
+      let score = 10;
+
+      const hasUrgency =
+        /\b(urgent|immediately|within \d+ (minutes|hours)|frozen|suspended|locked|legal action|arrest|final notice|act now|expire)\b/.test(
+          lower
+        );
+      const hasCredentialAsk =
+        /\b(otp|one-time|passcode|password|pin|cvv|ssn|bank details|login|verify your identity|kyc)\b/.test(
+          lower
+        );
+      const hasImpersonation =
+        /\b(bank|irs|tax|police|customs|government|fedex|dhl|amazon|paypal|apple|microsoft|support team)\b/.test(
+          lower
+        );
+      const hasPaymentDemand =
+        /\b(gift card|wire transfer|crypto|bitcoin|usdt|upi|transfer|pay|fee|fine|invoice|refund)\b/.test(
+          lower
+        );
+      const hasRewardBait =
+        /\b(winner|lottery|prize|cashback|claim your|congratulations|selected|inheritance|free iphone)\b/.test(
+          lower
+        );
+      const hasUnknownApp =
+        /\b(apk|anydesk|teamviewer|quick support|install app|download app|remote access)\b/.test(lower);
+      const hasSuspiciousLinkText =
+        /(https?:\/\/[^\s]+|\.(xyz|top|tk|gq|click|club|loan)\b|bit\.ly|tinyurl)/i.test(lower);
+
+      if (hasUrgency) {
+        score += 24;
+        warningSigns.push({
+          category: 'Urgency & Fear',
+          label: 'Artificial Time Pressure or Threat',
+          severity: 'high',
+          evidence: content.slice(0, 140),
+          explanation: 'Creates panic or a strict deadline so you act before verifying.',
+        });
+        tactics.push({
+          technique: 'Manufactured Urgency',
+          description: 'Pressures the recipient with account lockouts, fines, or short deadlines.',
+        });
+      }
+      if (hasCredentialAsk) {
+        score += 32;
+        warningSigns.push({
+          category: 'Credential Theft',
+          label: 'Requests OTP, Password, or Sensitive Verification',
+          severity: 'high',
+          evidence: content.slice(0, 140),
+          explanation: 'Legitimate organizations never ask you to reply with OTPs, PINs, or passwords.',
+        });
+        tactics.push({
+          technique: 'Credential Harvesting',
+          description: 'Attempts to capture one-time codes or login details.',
+        });
+      }
+      if (hasImpersonation) {
+        score += 18;
+        warningSigns.push({
+          category: 'Impersonation',
+          label: 'Claims Authority or Well-Known Brand',
+          severity: 'medium',
+          evidence: content.slice(0, 120),
+          explanation: 'References banks, tax agencies, couriers, or major tech brands.',
+        });
+        tactics.push({
+          technique: 'Authority Impersonation',
+          description: 'Borrows trust from an official institution to lower skepticism.',
+        });
+      }
+      if (hasPaymentDemand) {
+        score += 22;
+        warningSigns.push({
+          category: 'Financial Pressure',
+          label: 'Unusual Payment or Fee Request',
+          severity: 'high',
+          evidence: content.slice(0, 120),
+          explanation: 'Requests gift cards, crypto, wire transfers, or urgent fees.',
+        });
+      }
+      if (hasRewardBait) {
+        score += 28;
+        warningSigns.push({
+          category: 'Reward Bait',
+          label: 'Unrealistic Prize, Lottery, or Refund Offer',
+          severity: 'high',
+          evidence: content.slice(0, 120),
+          explanation: 'Uses unexpected prizes or windfalls to lure clicks or upfront fees.',
+        });
+      }
+      if (hasUnknownApp) {
+        score += 28;
+        warningSigns.push({
+          category: 'Malware / Remote Access',
+          label: 'Request to Install Unknown App or Remote Tool',
+          severity: 'high',
+          evidence: content.slice(0, 120),
+          explanation: 'Remote-support or APK installs can grant attackers full device control.',
+        });
+      }
+      if (urlAnatomy) {
+        for (const sig of urlAnatomy.lexicalFlags) {
+          score += 18;
+          warningSigns.push({
+            category: 'URL Structure',
+            label: 'Suspicious URL Signal',
+            severity: 'high',
+            evidence: urlAnatomy.hostname || content.slice(0, 100),
+            explanation: sig,
+          });
+        }
+      } else if (hasSuspiciousLinkText) {
+        score += 18;
+        warningSigns.push({
+          category: 'Suspicious Link',
+          label: 'Embedded Link or High-Risk Domain TLD',
+          severity: 'medium',
+          evidence: content.slice(0, 120),
+          explanation: 'Contains unverified external links or shortened URLs.',
+        });
+      }
+
+      if (mode === 'phone' && phoneAnatomy) {
+        if (phoneAnatomy.suspiciousCallReportsCount > 0) {
+          score += 22;
+        }
+        const statsKey = normalizePhoneStatsKey(phoneAnatomy.digitsOnly);
+        const provisional = sanitizeClassification('', clampScore(score));
+        const updatedStats = recordPhoneScanStats(
+          statsKey,
+          provisional === 'Suspicious' || provisional === 'High Risk'
+        );
+        phoneAnatomy = {
+          ...phoneAnatomy,
+          suspiciousCallReportsCount: updatedStats.suspiciousCallReportsCount,
+          totalScansCount: updatedStats.totalScansCount,
+          ...(updatedStats.lastFlaggedAt ? { lastFlaggedAt: updatedStats.lastFlaggedAt } : {}),
+        };
+      }
+
+      const riskScore = clampScore(score);
+      const classification = sanitizeClassification('', riskScore);
+      const isSpam = riskScore >= 35 || hasRewardBait || hasSuspiciousLinkText;
+      const spamScore = clampScore(isSpam ? Math.max(45, riskScore - 5) : 8);
+
+      const fallbackResult: ScanAnalysisResult = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        mode,
+        input: content,
+        language,
+        analyzedAt: new Date().toISOString(),
+        classification,
+        riskScore,
+        headline:
+          classification === 'High Risk'
+            ? 'Multiple strong indicators of phishing or fraud detected'
+            : classification === 'Suspicious'
+              ? 'Warning signs detected — verify independently before acting'
+              : 'No obvious scam patterns detected in this submission',
+        explanation:
+          warningSigns.length > 0
+            ? `ScamShield detected ${warningSigns.length} risk indicator(s), including ${warningSigns
+                .slice(0, 2)
+                .map((w) => w.label.toLowerCase())
+                .join(' and ')}. Treat unexpected requests for links, codes, or payments with caution.`
+            : 'No classic urgency, OTP harvesting, or malicious URL structure markers were found, though you should still verify unfamiliar senders via official channels.',
+        uncertaintyNote:
+          'Completed using ScamShield fast local security heuristics while the cloud AI model was temporarily busy. Automated checks cannot guarantee 100% safety.',
+        ...(mode === 'phone'
+          ? {
+              claimedCallerIdentity: hasImpersonation
+                ? 'Caller/message referenced a bank, delivery, or official institution (unverified — caller IDs can be spoofed).'
+                : 'No verified caller identity; carrier subscriber details are private.',
+            }
+          : {}),
+        warningSigns,
+        socialEngineeringTactics: tactics,
+        recommendations: [
+          'Do not click links or download attachments from unexpected messages.',
+          'Never share OTPs, passwords, PINs, or banking details with any caller or link.',
+          'Verify the request using official phone numbers or apps you open directly yourself.',
+        ],
+        spamAssessment: {
+          isSpam,
+          spamScore,
+          spamCategory: isSpam ? 'Phishing / Scam Spam' : 'Not Spam',
+          spamIndicators: warningSigns.map((w) => w.label).slice(0, 4),
+          summary: isSpam
+            ? 'Shows outreach traits consistent with scam or phishing spam.'
+            : 'No bulk spam markers detected.',
+        },
+        scamDna: {
+          urgencyAndFear: hasUrgency ? 88 : Math.round(riskScore * 0.2),
+          impersonation: hasImpersonation ? 84 : Math.round(riskScore * 0.2),
+          financialPressure: hasPaymentDemand ? 82 : Math.round(riskScore * 0.15),
+          credentialTheft: hasCredentialAsk ? 92 : Math.round(riskScore * 0.2),
+          rewardBait: hasRewardBait ? 86 : Math.round(riskScore * 0.1),
+          manipulation: clampScore(Math.max(riskScore * 0.9, tactics.length * 30)),
+        },
+        ...(urlAnatomy ? { urlAnatomy } : {}),
+        ...(phoneAnatomy ? { phoneAnatomy } : {}),
+      };
+
+      res.json(fallbackResult);
     }
   });
 
@@ -1306,6 +1519,387 @@ ${scanContext ? `\nContext from user's recent ScamShield scan:\n${scanContext}` 
     } catch (error) {
       console.error('Gmail security check error:', error);
       res.status(500).json({ error: 'Unable to check Gmail security alerts right now. Please try again.' });
+    }
+  });
+
+  const DISPOSABLE_EMAIL_DOMAINS = new Set([
+    'mailinator.com',
+    'guerrillamail.com',
+    '10minutemail.com',
+    'tempmail.com',
+    'temp-mail.org',
+    'yopmail.com',
+    'throwawaymail.com',
+    'trashmail.com',
+    'getnada.com',
+    'sharklasers.com',
+    'dispostable.com',
+    'mohmal.com',
+    'fakeinbox.com',
+  ]);
+
+  const EMAIL_VERIFY_SCHEMA = {
+    type: Type.OBJECT,
+    properties: {
+      verdict: {
+        type: Type.STRING,
+        description: 'Must be exactly one of: "Safe", "Suspicious", or "High Risk".',
+      },
+      riskScore: {
+        type: Type.INTEGER,
+        description: '0 to 100 risk score.',
+      },
+      headline: { type: Type.STRING },
+      explanation: { type: Type.STRING },
+      warningSigns: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            category: { type: Type.STRING },
+            label: { type: Type.STRING },
+            severity: { type: Type.STRING },
+            evidence: { type: Type.STRING },
+            explanation: { type: Type.STRING },
+          },
+          required: ['category', 'label', 'severity', 'evidence', 'explanation'],
+        },
+      },
+      recommendations: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+      },
+      scamDna: RESPONSE_SCHEMA.properties.scamDna,
+    },
+    required: [
+      'verdict',
+      'riskScore',
+      'headline',
+      'explanation',
+      'warningSigns',
+      'recommendations',
+      'scamDna',
+    ],
+  };
+
+  app.post('/api/email/verify', async (req, res) => {
+    const body = req.body as {
+      emailAddress?: unknown;
+      emailContent?: unknown;
+      language?: unknown;
+    } | undefined;
+
+    const emailAddress =
+      typeof body?.emailAddress === 'string' ? body.emailAddress.trim().slice(0, 254) : '';
+    const emailContent =
+      typeof body?.emailContent === 'string' ? body.emailContent.trim().slice(0, 8000) : '';
+    const language = resolveLanguage(body?.language);
+    const languageName = LANGUAGE_NAMES[language];
+
+    if (!emailAddress && !emailContent) {
+      res.status(400).json({
+        error: 'Please enter an email address or paste email content to verify.',
+      });
+      return;
+    }
+
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+    const extractedFromContent =
+      !emailAddress && emailContent
+        ? emailContent.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0] || ''
+        : '';
+    const targetEmail = emailAddress || extractedFromContent;
+    const syntaxValid = targetEmail ? emailRegex.test(targetEmail) : false;
+    const domain = targetEmail.includes('@') ? targetEmail.split('@')[1].toLowerCase() : '';
+    const isDisposableDomain = Boolean(domain && DISPOSABLE_EMAIL_DOMAINS.has(domain));
+
+    let mxRecords: string[] = [];
+    let hasMxRecords = false;
+    let hasSpfRecord = false;
+    let spfSummary = 'Not checked (no domain provided)';
+    let hasDmarcRecord = false;
+    let dmarcPolicy = 'Not checked (no domain provided)';
+
+    if (domain && /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(domain)) {
+      const [mxRes, txtRes, dmarcRes] = await Promise.allSettled([
+        dns.resolveMx(domain),
+        dns.resolveTxt(domain),
+        dns.resolveTxt(`_dmarc.${domain}`),
+      ]);
+
+      if (mxRes.status === 'fulfilled' && Array.isArray(mxRes.value)) {
+        mxRecords = mxRes.value
+          .sort((a, b) => a.priority - b.priority)
+          .map((m) => m.exchange)
+          .slice(0, 4);
+        hasMxRecords = mxRecords.length > 0;
+      }
+
+      if (txtRes.status === 'fulfilled' && Array.isArray(txtRes.value)) {
+        const flatTxt = txtRes.value.map((chunks) => chunks.join(''));
+        const spf = flatTxt.find((t) => t.toLowerCase().startsWith('v=spf1'));
+        if (spf) {
+          hasSpfRecord = true;
+          spfSummary = spf.slice(0, 140);
+        } else {
+          spfSummary = 'No SPF record published';
+        }
+      } else {
+        spfSummary = 'No SPF record found';
+      }
+
+      if (dmarcRes.status === 'fulfilled' && Array.isArray(dmarcRes.value)) {
+        const flatDmarc = dmarcRes.value.map((chunks) => chunks.join(''));
+        const dmarc = flatDmarc.find((t) => t.toLowerCase().includes('v=dmarc1'));
+        if (dmarc) {
+          hasDmarcRecord = true;
+          const pMatch = dmarc.match(/\bp=([a-z]+)/i);
+          dmarcPolicy = pMatch ? `Policy: p=${pMatch[1]}` : dmarc.slice(0, 120);
+        } else {
+          dmarcPolicy = 'No DMARC policy published';
+        }
+      } else {
+        dmarcPolicy = 'No DMARC policy found';
+      }
+    } else if (emailAddress) {
+      spfSummary = 'Invalid email domain';
+      dmarcPolicy = 'Invalid email domain';
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      const fallbackScore = !syntaxValid && emailAddress ? 78 : !hasMxRecords && domain ? 72 : isDisposableDomain ? 80 : 20;
+      const verdict = sanitizeClassification('', fallbackScore);
+      const fallbackResult: EmailVerificationResult = {
+        id: `em-${Date.now()}`,
+        checkedAt: new Date().toISOString(),
+        emailAddress: targetEmail || '(Email snippet only)',
+        domain,
+        syntaxValid,
+        isDisposableDomain,
+        hasMxRecords,
+        mxRecords,
+        hasSpfRecord,
+        spfSummary,
+        hasDmarcRecord,
+        dmarcPolicy,
+        verdict,
+        riskScore: fallbackScore,
+        headline: hasMxRecords
+          ? `Domain ${domain} has active mail servers${hasDmarcRecord ? ' and DMARC protection' : ''}.`
+          : `Could not verify active mail servers for ${targetEmail || 'this submission'}.`,
+        explanation:
+          'DNS mail authentication records (MX, SPF, DMARC) were checked. Configure GEMINI_API_KEY for full AI phishing content analysis.',
+        warningSigns: [],
+        recommendations: [
+          'Verify unexpected financial or login requests directly through official websites.',
+          'Never share passwords, PINs, or OTP verification codes via email.',
+        ],
+        scamDna: sanitizeScamDna(undefined, fallbackScore),
+      };
+      res.json(fallbackResult);
+      return;
+    }
+
+    try {
+      const prompt = `Analyze this email address and optional email content/headers for authenticity, spoofing, phishing, spam, and social engineering risk.
+Respond in ${languageName}.
+
+Submitted Email Address: ${targetEmail || 'None supplied'}
+Domain: ${domain || 'None'}
+Syntax Valid: ${syntaxValid}
+Disposable Domain Match: ${isDisposableDomain}
+Live DNS MX Records Found: ${hasMxRecords ? mxRecords.join(', ') : 'NONE FOUND'}
+Live DNS SPF Record: ${spfSummary}
+Live DNS DMARC Record: ${dmarcPolicy}
+
+Email Subject / Headers / Body Provided:
+"""
+${emailContent || '(No body/headers provided — evaluate email address & DNS authentication posture only)'}
+"""
+
+Instructions:
+- Check for typosquatting / lookalike domains (e.g., paypa1, arnazon, microsfot, fake bank/gov domains), missing MX records, disposable throwaway domains, missing SPF/DMARC, or phishing/urgency/credential-theft/reward-bait tactics in the email text.
+- If a standard provider like gmail.com or outlook.com has valid MX/SPF/DMARC and no malicious text, mark it "Safe" with a low score (0-20), while noting that free webmail addresses can still be registered by anyone so sender identity should be verified if unexpected.
+- Provide Scam DNA scores (0-100) across urgencyAndFear, impersonation, financialPressure, credentialTheft, rewardBait, and manipulation.
+- Never ask for or claim to guarantee 100% safety.`;
+
+      const callEmailAi = () =>
+        ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: prompt,
+          config: {
+            systemInstruction:
+              'You are ScamShield AI Email & Domain Security Analyst. Never guarantee absolute safety and never ask for sensitive user secrets.',
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: EMAIL_VERIFY_SCHEMA,
+          },
+        });
+
+      let response;
+      try {
+        response = await callEmailAi();
+      } catch (firstErr) {
+        const e = firstErr as { status?: number; message?: string };
+        if (e.status === 503 || e.message?.includes('503')) {
+          await new Promise((r) => setTimeout(r, 800));
+          response = await callEmailAi();
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const parsed = JSON.parse(response.text || '{}') as {
+        verdict?: string;
+        riskScore?: number;
+        headline?: string;
+        explanation?: string;
+        warningSigns?: Array<{
+          category?: string;
+          label?: string;
+          severity?: string;
+          evidence?: string;
+          explanation?: string;
+        }>;
+        recommendations?: string[];
+        scamDna?: Partial<Record<keyof ScamDnaFingerprint, unknown>>;
+      };
+
+      const riskScore = clampScore(parsed.riskScore ?? (isDisposableDomain ? 75 : 20));
+      const verdict = sanitizeClassification(parsed.verdict || '', riskScore);
+
+      const result: EmailVerificationResult = {
+        id: `em-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        checkedAt: new Date().toISOString(),
+        emailAddress: targetEmail || '(Email content scan)',
+        domain,
+        syntaxValid,
+        isDisposableDomain,
+        hasMxRecords,
+        mxRecords,
+        hasSpfRecord,
+        spfSummary,
+        hasDmarcRecord,
+        dmarcPolicy,
+        verdict,
+        riskScore,
+        headline: parsed.headline || `Verification complete for ${targetEmail || 'email content'}`,
+        explanation: parsed.explanation || 'Review DNS authentication and email details below.',
+        warningSigns: Array.isArray(parsed.warningSigns)
+          ? parsed.warningSigns.slice(0, 6).map((w) => ({
+              category: w.category || 'Email Security',
+              label: w.label || 'Signal',
+              severity:
+                w.severity === 'high' || w.severity === 'medium' || w.severity === 'low'
+                  ? w.severity
+                  : 'medium',
+              evidence: w.evidence || '',
+              explanation: w.explanation || '',
+            }))
+          : [],
+        recommendations: Array.isArray(parsed.recommendations)
+          ? parsed.recommendations.filter((r): r is string => typeof r === 'string').slice(0, 5)
+          : ['Verify the sender independently before clicking links or replying.'],
+        scamDna: sanitizeScamDna(parsed.scamDna, riskScore),
+      };
+
+      res.json(result);
+    } catch (error) {
+      console.error('Email verification AI fallback triggered:', error);
+      const lowerText = `${targetEmail} ${emailContent}`.toLowerCase();
+      const warningSigns: EmailVerificationResult['warningSigns'] = [];
+      let score = 12;
+
+      if (emailAddress && !syntaxValid) {
+        score += 35;
+        warningSigns.push({
+          category: 'Format',
+          label: 'Invalid Email Syntax',
+          severity: 'high',
+          evidence: targetEmail,
+          explanation: 'The submitted email address is not formatted properly.',
+        });
+      }
+      if (isDisposableDomain) {
+        score += 55;
+        warningSigns.push({
+          category: 'Domain Reputation',
+          label: 'Disposable / Throwaway Email Domain',
+          severity: 'high',
+          evidence: domain,
+          explanation: 'Temporary email providers are frequently abused for untraceable scams.',
+        });
+      }
+      if (domain && !hasMxRecords) {
+        score += 45;
+        warningSigns.push({
+          category: 'DNS Verification',
+          label: 'No Active Mail Servers (MX)',
+          severity: 'high',
+          evidence: domain,
+          explanation: 'This domain has no valid MX records to receive legitimate email.',
+        });
+      }
+      if (domain && !hasSpfRecord) {
+        score += 12;
+        warningSigns.push({
+          category: 'Spoofing Defense',
+          label: 'Missing SPF Record',
+          severity: 'medium',
+          evidence: domain,
+          explanation: 'Domain does not publish SPF authorization for outbound senders.',
+        });
+      }
+      if (/\b(otp|passcode|password|suspended|urgent|verify your account|wire transfer|gift card|paypa1|arnazon)\b/.test(lowerText) || /\.(xyz|top|tk|gq|click)\b/.test(domain)) {
+        score += 48;
+        warningSigns.push({
+          category: 'Phishing Signals',
+          label: 'Suspicious Phishing / Lookalike Wording',
+          severity: 'high',
+          evidence: emailContent ? emailContent.slice(0, 120) : targetEmail,
+          explanation: 'Detected high-risk urgency, credential request, or suspicious domain indicators.',
+        });
+      }
+
+      const finalScore = clampScore(score);
+      const verdict = sanitizeClassification('', finalScore);
+      const fallbackResult: EmailVerificationResult = {
+        id: `em-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        checkedAt: new Date().toISOString(),
+        emailAddress: targetEmail || '(Email content scan)',
+        domain,
+        syntaxValid,
+        isDisposableDomain,
+        hasMxRecords,
+        mxRecords,
+        hasSpfRecord,
+        spfSummary,
+        hasDmarcRecord,
+        dmarcPolicy,
+        verdict,
+        riskScore: finalScore,
+        headline:
+          verdict === 'Safe'
+            ? `Live DNS checks passed for ${domain || targetEmail || 'submission'}.`
+            : `Warning signs detected for ${targetEmail || 'this email submission'}.`,
+        explanation:
+          'Completed using live DNS authentication lookups (MX, SPF, DMARC) and heuristic phishing inspection.',
+        warningSigns,
+        recommendations: [
+          'Never share OTPs, passwords, or banking credentials via email links.',
+          'Confirm unexpected alerts directly through the official company website or app.',
+        ],
+        scamDna: {
+          urgencyAndFear: /\b(urgent|immediately|suspended|expire)\b/.test(lowerText) ? 84 : Math.round(finalScore * 0.25),
+          impersonation: /\b(paypa1|arnazon|security|bank|support)\b/.test(lowerText) || !hasDmarcRecord ? 72 : Math.round(finalScore * 0.25),
+          financialPressure: /\b(transfer|payment|invoice|gift card|fee)\b/.test(lowerText) ? 78 : Math.round(finalScore * 0.2),
+          credentialTheft: /\b(otp|password|pin|login|verify)\b/.test(lowerText) ? 88 : Math.round(finalScore * 0.2),
+          rewardBait: /\b(winner|lottery|prize|reward|bonus)\b/.test(lowerText) ? 80 : Math.round(finalScore * 0.15),
+          manipulation: clampScore(finalScore * 0.85),
+        },
+      };
+      res.json(fallbackResult);
     }
   });
 

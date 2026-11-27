@@ -33,7 +33,7 @@ interface ScannerWorkspaceProps {
   currentResult: ScanAnalysisResult | null;
   isLoading: boolean;
   errorMessage: string | null;
-  onAnalyze: (phoneOpts?: PhoneScanOptions) => void;
+  onAnalyze: (phoneOpts?: PhoneScanOptions, contentOverride?: string) => void;
   onReset: () => void;
   onAskAssistant: (result: ScanAnalysisResult) => void;
   onOpenPhoneProtection: () => void;
@@ -93,9 +93,25 @@ export function ScannerWorkspace({
 
   const handleLoadFirstSample = () => {
     const first = modeSamples[0];
-    if (first) {
-      handleLoadSample(first.id, first.content);
+    if (!first) return;
+    handleLoadSample(first.id, first.content);
+    if (mode === 'phone') {
+      const parts = first.content.split(/\s+—\s+/);
+      const rawPhone = (parts[0] || first.content).trim();
+      const matchedCountry = COUNTRY_DIAL_OPTIONS.find(
+        (c) => c.dialCode && rawPhone.startsWith(c.dialCode)
+      );
+      onAnalyze(
+        {
+          countryDialCode: matchedCountry?.dialCode || undefined,
+          countryName: matchedCountry?.name || undefined,
+          combinedContent: first.content,
+        },
+        first.content
+      );
+      return;
     }
+    onAnalyze(undefined, first.content);
   };
 
   const handleClear = () => {
